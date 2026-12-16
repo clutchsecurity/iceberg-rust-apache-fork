@@ -149,7 +149,7 @@ impl FileIO {
         } else {
             format!("{relative_path}/")
         };
-        Ok(op.remove_all(&path).await?)
+        super::storage::delete_all_under(&op, &path).await
     }
 
     /// Check file exists.
