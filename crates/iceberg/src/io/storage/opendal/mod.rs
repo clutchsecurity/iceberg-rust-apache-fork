@@ -26,6 +26,7 @@ use async_trait::async_trait;
 #[cfg(feature = "storage-azdls")]
 use azdls::AzureStorageScheme;
 use bytes::Bytes;
+use opendal::Operator;
 use opendal::layers::RetryLayer;
 #[cfg(not(madsim))]
 use opendal::layers::TimeoutLayer;
@@ -39,7 +40,6 @@ use opendal::services::GcsConfig;
 use opendal::services::OssConfig;
 #[cfg(feature = "storage-s3")]
 use opendal::services::S3Config;
-use opendal::{Operator, Scheme};
 #[cfg(feature = "storage-s3")]
 pub use s3::CustomAwsCredentialLoader;
 use serde::{Deserialize, Serialize};
@@ -447,7 +447,66 @@ impl OpenDalStorage {
             "gs" | "gcs" => Ok(Scheme::Gcs),
             "oss" => Ok(Scheme::Oss),
             "abfss" | "abfs" | "wasbs" | "wasb" => Ok(Scheme::Azdls),
-            s => Ok(s.parse::<Scheme>()?),
+            s => Ok(Scheme::from_opendal_name(s)),
+        }
+    }
+}
+
+/// Deletes every entry listed under the directory `path` (which ends with `/`).
+///
+/// This is what opendal 0.55's `Operator::remove_all` did, and what `delete_prefix` relies on:
+/// it lists, then deletes what it listed. opendal 0.56 deprecated `remove_all` for
+/// `delete_with(path).recursive(true)`, which on the local-fs backend strips the trailing `/`
+/// and deletes a FILE named by `path`, where listing `file/` finds nothing and leaves it alone.
+/// Object stores behave the same either way: they list the prefix.
+pub(crate) async fn delete_all_under(op: &Operator, path: &str) -> Result<()> {
+    let lister = op.lister_with(path).recursive(true).await?;
+    Ok(op.delete_try_stream(lister).await?)
+}
+
+/// The storage backends `OpenDalStorage::build` dispatches on.
+///
+/// opendal 0.56 removed `opendal::Scheme`, which this used to be. `from_opendal_name` keeps
+/// what its `FromStr` did for the names it shared with the arms above: the lowercased opendal
+/// service name maps to its backend, anything else is carried to the "not supported" error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Scheme {
+    Memory,
+    Fs,
+    S3,
+    Gcs,
+    Azblob,
+    Oss,
+    Azdls,
+    Other(String),
+}
+
+impl Scheme {
+    fn from_opendal_name(name: &str) -> Self {
+        match name.to_lowercase().as_str() {
+            "memory" => Scheme::Memory,
+            "fs" => Scheme::Fs,
+            "s3" => Scheme::S3,
+            "gcs" => Scheme::Gcs,
+            "azblob" => Scheme::Azblob,
+            "oss" => Scheme::Oss,
+            "azdls" => Scheme::Azdls,
+            other => Scheme::Other(other.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for Scheme {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Scheme::Memory => write!(f, "memory"),
+            Scheme::Fs => write!(f, "fs"),
+            Scheme::S3 => write!(f, "s3"),
+            Scheme::Gcs => write!(f, "gcs"),
+            Scheme::Azblob => write!(f, "azblob"),
+            Scheme::Oss => write!(f, "oss"),
+            Scheme::Azdls => write!(f, "azdls"),
+            Scheme::Other(name) => write!(f, "{name}"),
         }
     }
 }
@@ -523,7 +582,7 @@ impl Storage for OpenDalStorage {
         } else {
             format!("{relative_path}/")
         };
-        Ok(op.remove_all(&path).await?)
+        delete_all_under(&op, &path).await
     }
 
     #[allow(unreachable_code, unused_variables)]

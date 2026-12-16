@@ -30,8 +30,9 @@ use bytes::Bytes;
 pub use config::*;
 pub use local_fs::{LocalFsStorage, LocalFsStorageFactory};
 pub use memory::{MemoryStorage, MemoryStorageFactory};
+pub(crate) use opendal::delete_all_under;
 #[cfg(feature = "storage-s3")]
-pub use opendal::CustomAwsCredentialLoader;
+pub use opendal::{AwsCredential, CustomAwsCredentialLoader, ProvideCredential};
 pub use opendal::{OpenDalStorage, OpenDalStorageFactory};
 
 use super::{FileMetadata, FileRead, FileWrite, InputFile, OutputFile};
