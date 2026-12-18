@@ -136,17 +136,7 @@ pub(crate) fn s3_config_build(
     })?;
 
     let mut cfg = cfg.clone();
-    // The instance role is a different identity, so don't use it when web identity fails.
-    cfg.disable_ec2_metadata |= uses_web_identity(&OsEnv);
-
-    let has_static_key = cfg.access_key_id.is_some() && cfg.secret_access_key.is_some();
-    let provider: Option<DynAwsCredentialProvider> = match customized_credential_load {
-        Some(loader) => Some(Arc::clone(&loader.0)),
-        None if cfg.role_arn.is_none() && !has_static_key => {
-            Some(Arc::new(default_credential_provider(&cfg)))
-        }
-        None => None,
-    };
+    let provider = retrying_credential_provider(&mut cfg, customized_credential_load, &OsEnv);
 
     let mut builder = cfg
         .into_builder()
@@ -154,7 +144,7 @@ pub(crate) fn s3_config_build(
         .bucket(bucket);
 
     if let Some(provider) = provider {
-        let chain = ProvideCredentialChain::new().push(RetryingCredentialProvider(provider));
+        let chain = ProvideCredentialChain::new().push(provider);
         builder = builder.credential_provider_chain(chain);
     }
 
@@ -162,6 +152,31 @@ pub(crate) fn s3_config_build(
 }
 
 type DynAwsCredentialProvider = Arc<dyn ProvideCredentialDyn<Credential = AwsCredential>>;
+
+/// Picks the credential provider to wrap in a retry, or `None` to keep opendal's own chain (static
+/// keys, `role_arn`). Under web identity it also turns off the instance role for every chain.
+fn retrying_credential_provider(
+    cfg: &mut S3Config,
+    customized_credential_load: &Option<CustomAwsCredentialLoader>,
+    env: &impl Env,
+) -> Option<RetryingCredentialProvider> {
+    let web_identity = uses_web_identity(env);
+    // The instance role is a different identity, so don't use it when web identity fails.
+    cfg.disable_ec2_metadata |= web_identity;
+
+    let has_static_key = cfg.access_key_id.is_some() && cfg.secret_access_key.is_some();
+    let inner: DynAwsCredentialProvider = match customized_credential_load {
+        Some(loader) => Arc::clone(&loader.0),
+        None if cfg.role_arn.is_none() && !has_static_key => {
+            Arc::new(default_credential_provider(cfg))
+        }
+        None => return None,
+    };
+    Some(RetryingCredentialProvider {
+        inner,
+        retry_no_credential: web_identity,
+    })
+}
 
 fn uses_web_identity(env: &impl Env) -> bool {
     env.var("AWS_ROLE_ARN").is_some()
@@ -190,10 +205,13 @@ fn default_credential_provider(cfg: &S3Config) -> DefaultCredentialProvider {
 /// Retries a credential load that failed with a retryable error, e.g. a throttled STS call.
 ///
 /// opendal's `RetryLayer` can't: a credential error reaches it as a permanent signing error.
-/// "No credential" is retried too, because reqsign's provider chains return it when a provider
-/// fails.
 #[derive(Debug)]
-struct RetryingCredentialProvider(DynAwsCredentialProvider);
+struct RetryingCredentialProvider {
+    inner: DynAwsCredentialProvider,
+    /// Also retry "no credential". Set under web identity, where reqsign's provider chains return
+    /// it when the STS call fails. Elsewhere it means there are no credentials, so fail at once.
+    retry_no_credential: bool,
+}
 
 impl ProvideCredential for RetryingCredentialProvider {
     type Credential = AwsCredential;
@@ -211,17 +229,19 @@ impl ProvideCredential for RetryingCredentialProvider {
             .with_max_times(3)
             .with_jitter();
         let load = || async {
-            self.0.provide_credential(ctx).await?.ok_or_else(|| {
-                reqsign_core::Error::credential_invalid("no provider returned a credential")
-                    .set_retryable(true)
-            })
+            match self.inner.provide_credential(ctx).await? {
+                None if self.retry_no_credential => Err(reqsign_core::Error::credential_invalid(
+                    "no provider returned a credential",
+                )
+                .set_retryable(true)),
+                credential => Ok(credential),
+            }
         };
         let start = Instant::now();
         load.retry(backoff)
             .when(|err| err.is_retryable() && start.elapsed() < RETRY_BUDGET)
             .notify(|err, delay| tracing::warn!("Retrying AWS credential load in {delay:?}: {err}"))
             .await
-            .map(Some)
     }
 }
 
@@ -305,8 +325,7 @@ mod tests {
         let file_io = FileIOBuilder::new("s3")
             .with_extension(CustomAwsCredentialLoader::new(ScriptedProvider::new(
                 |load| match load {
-                    0 => Err(reqsign_core::Error::rate_limited("Throttling")),
-                    1 => Ok(None),
+                    0 | 1 => Err(reqsign_core::Error::rate_limited("Throttling")),
                     _ => Ok(Some(AwsCredential {
                         access_key_id: "key".to_string(),
                         secret_access_key: "secret".to_string(),
@@ -326,20 +345,68 @@ mod tests {
         head.assert_async().await;
     }
 
-    #[tokio::test]
-    async fn test_permanent_credential_error_is_not_retried() {
-        let provider = Arc::new(ScriptedProvider::new(|_| {
-            Err(reqsign_core::Error::permission_denied("AccessDenied"))
-        }));
-        let result = RetryingCredentialProvider(provider.clone())
-            .provide_credential(&Context::new())
-            .await;
-
-        assert!(result.is_err());
-        assert_eq!(provider.loads.load(Ordering::SeqCst), 1);
+    /// Loads once through a `RetryingCredentialProvider` and returns how often `inner` was asked.
+    async fn loads_until_given_up(
+        script: fn(usize) -> reqsign_core::Result<Option<AwsCredential>>,
+        retry_no_credential: bool,
+    ) -> usize {
+        let inner = Arc::new(ScriptedProvider::new(script));
+        let provider = RetryingCredentialProvider {
+            inner: inner.clone(),
+            retry_no_credential,
+        };
+        let _ = provider.provide_credential(&Context::new()).await;
+        inner.loads.load(Ordering::SeqCst)
     }
 
-    /// Loads from the default chain with `envs` and checks how often it asks for instance metadata.
+    #[tokio::test]
+    async fn test_permanent_failure_is_not_retried() {
+        let denied = |_| Err(reqsign_core::Error::permission_denied("AccessDenied"));
+        assert_eq!(loads_until_given_up(denied, true).await, 1);
+        assert_eq!(loads_until_given_up(|_| Ok(None), false).await, 1);
+        assert_eq!(loads_until_given_up(|_| Ok(None), true).await, 4);
+    }
+
+    #[test]
+    fn test_which_setups_get_the_retry() {
+        let no_env = StaticEnv {
+            home_dir: None,
+            envs: HashMap::new(),
+        };
+        let wrapped = |mut cfg: S3Config, loader: Option<CustomAwsCredentialLoader>| {
+            retrying_credential_provider(&mut cfg, &loader, &no_env).is_some()
+        };
+        let loader = CustomAwsCredentialLoader::new(ScriptedProvider::new(|_| Ok(None)));
+        let mut static_key = S3Config::default();
+        static_key.access_key_id = Some("key".to_string());
+        static_key.secret_access_key = Some("secret".to_string());
+        let mut role_arn = S3Config::default();
+        role_arn.role_arn = Some("arn:aws:iam::123456789012:role/test".to_string());
+        let web_identity = StaticEnv {
+            home_dir: None,
+            envs: HashMap::from([
+                ("AWS_ROLE_ARN".to_string(), "arn".to_string()),
+                (
+                    "AWS_WEB_IDENTITY_TOKEN_FILE".to_string(),
+                    "/token".to_string(),
+                ),
+            ]),
+        };
+        let retries_no_credential = |env: &StaticEnv| {
+            retrying_credential_provider(&mut S3Config::default(), &None, env)
+                .unwrap()
+                .retry_no_credential
+        };
+
+        assert!(retries_no_credential(&web_identity));
+        assert!(!retries_no_credential(&no_env));
+        assert!(wrapped(S3Config::default(), None));
+        assert!(wrapped(static_key.clone(), Some(loader)));
+        assert!(!wrapped(static_key, None));
+        assert!(!wrapped(role_arn, None));
+    }
+
+    /// Loads from the default setup with `envs` and checks how often it asks for instance metadata.
     async fn assert_metadata_requests(envs: &[(&str, &str)], expected: usize) {
         let mut server = Server::new_async().await;
         let metadata_token = server
@@ -357,15 +424,12 @@ mod tests {
                 .map(|(key, value)| (key.to_string(), value.to_string()))
                 .collect(),
         };
-        let mut cfg = S3Config::default();
-        cfg.disable_ec2_metadata = uses_web_identity(&env);
+        let provider = retrying_credential_provider(&mut S3Config::default(), &None, &env).unwrap();
         let ctx = Context::new()
             .with_http_send(HttpTransporter::default())
             .with_env(env);
 
-        let _ = default_credential_provider(&cfg)
-            .provide_credential(&ctx)
-            .await;
+        let _ = provider.provide_credential(&ctx).await;
         metadata_token.assert_async().await;
     }
 
