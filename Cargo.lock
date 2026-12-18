@@ -3558,6 +3558,7 @@ dependencies = [
  "itertools 0.13.0",
  "minijinja",
  "mockall",
+ "mockito",
  "moka",
  "murmur3",
  "once_cell",

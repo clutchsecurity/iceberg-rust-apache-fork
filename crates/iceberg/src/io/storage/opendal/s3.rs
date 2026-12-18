@@ -17,14 +17,17 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use backon::{ExponentialBuilder, Retryable};
 use opendal::services::S3Config;
 use opendal::{Configurator, Operator};
 /// AWS credentials: access key ID, secret access key, and optional session token.
 pub use reqsign_aws_v4::Credential as AwsCredential;
+use reqsign_aws_v4::DefaultCredentialProvider;
 /// Trait for types that can asynchronously supply [`AwsCredential`] to a [`CustomAwsCredentialLoader`].
 pub use reqsign_core::ProvideCredential;
-use reqsign_core::{ProvideCredentialChain, ProvideCredentialDyn};
+use reqsign_core::{Context, Env, OsEnv, ProvideCredentialChain, ProvideCredentialDyn};
 use url::Url;
 
 use crate::io::{
@@ -132,18 +135,94 @@ pub(crate) fn s3_config_build(
         )
     })?;
 
+    let mut cfg = cfg.clone();
+    // The instance role is a different identity, so don't use it when web identity fails.
+    cfg.disable_ec2_metadata |= uses_web_identity(&OsEnv);
+
+    let has_static_key = cfg.access_key_id.is_some() && cfg.secret_access_key.is_some();
+    let provider: Option<DynAwsCredentialProvider> = match customized_credential_load {
+        Some(loader) => Some(Arc::clone(&loader.0)),
+        None if cfg.role_arn.is_none() && !has_static_key => {
+            Some(Arc::new(default_credential_provider(&cfg)))
+        }
+        None => None,
+    };
+
     let mut builder = cfg
-        .clone()
         .into_builder()
         // Set bucket name.
         .bucket(bucket);
 
-    if let Some(loader) = customized_credential_load {
-        let chain = ProvideCredentialChain::new().push(Arc::clone(&loader.0));
+    if let Some(provider) = provider {
+        let chain = ProvideCredentialChain::new().push(RetryingCredentialProvider(provider));
         builder = builder.credential_provider_chain(chain);
     }
 
     Ok(Operator::new(builder)?)
+}
+
+type DynAwsCredentialProvider = Arc<dyn ProvideCredentialDyn<Credential = AwsCredential>>;
+
+fn uses_web_identity(env: &impl Env) -> bool {
+    env.var("AWS_ROLE_ARN").is_some()
+        && env
+            .var("AWS_WEB_IDENTITY_TOKEN_FILE")
+            .is_some_and(|path| !path.is_empty())
+}
+
+/// The provider opendal's S3 builder uses when nothing is overridden.
+///
+/// Copied from `S3Builder::build` in opendal-service-s3 (`backend.rs`): check it on every opendal
+/// upgrade.
+fn default_credential_provider(cfg: &S3Config) -> DefaultCredentialProvider {
+    let mut builder = DefaultCredentialProvider::builder();
+    if cfg.disable_config_load {
+        builder = builder.no_env().no_profile();
+    } else if let Some(profile) = cfg.profile.as_deref().filter(|profile| !profile.is_empty()) {
+        builder = builder.with_profile(profile);
+    }
+    if cfg.disable_ec2_metadata {
+        builder = builder.no_imds();
+    }
+    builder.build()
+}
+
+/// Retries a credential load that failed with a retryable error, e.g. a throttled STS call.
+///
+/// opendal's `RetryLayer` can't: a credential error reaches it as a permanent signing error.
+/// "No credential" is retried too, because reqsign's provider chains return it when a provider
+/// fails.
+#[derive(Debug)]
+struct RetryingCredentialProvider(DynAwsCredentialProvider);
+
+impl ProvideCredential for RetryingCredentialProvider {
+    type Credential = AwsCredential;
+
+    async fn provide_credential(
+        &self,
+        ctx: &Context,
+    ) -> reqsign_core::Result<Option<AwsCredential>> {
+        // `RetryLayer` retries a timed out operation, and with it this whole loop, so stop well
+        // within the `TimeoutLayer`'s default 10s per IO.
+        const RETRY_BUDGET: Duration = Duration::from_secs(5);
+
+        let backoff = ExponentialBuilder::default()
+            .with_min_delay(Duration::from_millis(300))
+            .with_max_times(3)
+            .with_jitter();
+        let load = || async {
+            self.0.provide_credential(ctx).await?.ok_or_else(|| {
+                reqsign_core::Error::credential_invalid("no provider returned a credential")
+                    .set_retryable(true)
+            })
+        };
+        let start = Instant::now();
+        load.retry(backoff)
+            .when(|err| err.is_retryable() && start.elapsed() < RETRY_BUDGET)
+            .notify(|err, delay| tracing::warn!("Retrying AWS credential load in {delay:?}: {err}"))
+            .await
+            .map(Some)
+    }
 }
 
 /// Custom AWS credential loader.
@@ -171,5 +250,133 @@ impl CustomAwsCredentialLoader {
     /// Create a new custom AWS credential loader from any [`ProvideCredential`] implementation.
     pub fn new(provider: impl ProvideCredential<Credential = AwsCredential> + 'static) -> Self {
         Self(Arc::new(provider) as Arc<dyn ProvideCredentialDyn<Credential = AwsCredential>>)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use mockito::{Matcher, Server};
+    use opendal::HttpTransporter;
+    use reqsign_core::StaticEnv;
+
+    use super::*;
+    use crate::io::FileIOBuilder;
+
+    /// Answers its n-th load (counting from 0) with `script(n)`.
+    #[derive(Debug)]
+    struct ScriptedProvider {
+        loads: AtomicUsize,
+        script: fn(usize) -> reqsign_core::Result<Option<AwsCredential>>,
+    }
+
+    impl ScriptedProvider {
+        fn new(script: fn(usize) -> reqsign_core::Result<Option<AwsCredential>>) -> Self {
+            Self {
+                loads: AtomicUsize::new(0),
+                script,
+            }
+        }
+    }
+
+    impl ProvideCredential for ScriptedProvider {
+        type Credential = AwsCredential;
+
+        async fn provide_credential(
+            &self,
+            _ctx: &Context,
+        ) -> reqsign_core::Result<Option<AwsCredential>> {
+            (self.script)(self.loads.fetch_add(1, Ordering::SeqCst))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_failed_credential_load_is_retried() {
+        let mut server = Server::new_async().await;
+        let head = server
+            .mock("HEAD", Matcher::Any)
+            .match_header(
+                "authorization",
+                Matcher::Regex("Credential=key/".to_string()),
+            )
+            .create_async()
+            .await;
+        let file_io = FileIOBuilder::new("s3")
+            .with_extension(CustomAwsCredentialLoader::new(ScriptedProvider::new(
+                |load| match load {
+                    0 => Err(reqsign_core::Error::rate_limited("Throttling")),
+                    1 => Ok(None),
+                    _ => Ok(Some(AwsCredential {
+                        access_key_id: "key".to_string(),
+                        secret_access_key: "secret".to_string(),
+                        session_token: None,
+                        expires_in: None,
+                    })),
+                },
+            )))
+            .with_props([
+                (S3_ENDPOINT, server.url()),
+                (S3_REGION, "us-east-1".to_string()),
+            ])
+            .build()
+            .unwrap();
+
+        assert!(file_io.exists("s3://bucket/key").await.unwrap());
+        head.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_permanent_credential_error_is_not_retried() {
+        let provider = Arc::new(ScriptedProvider::new(|_| {
+            Err(reqsign_core::Error::permission_denied("AccessDenied"))
+        }));
+        let result = RetryingCredentialProvider(provider.clone())
+            .provide_credential(&Context::new())
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(provider.loads.load(Ordering::SeqCst), 1);
+    }
+
+    /// Loads from the default chain with `envs` and checks how often it asks for instance metadata.
+    async fn assert_metadata_requests(envs: &[(&str, &str)], expected: usize) {
+        let mut server = Server::new_async().await;
+        let metadata_token = server
+            .mock("PUT", "/latest/api/token")
+            .with_status(500)
+            .expect(expected)
+            .create_async()
+            .await;
+        let url = server.url();
+        let env = StaticEnv {
+            home_dir: None,
+            envs: envs
+                .iter()
+                .chain(&[("AWS_EC2_METADATA_SERVICE_ENDPOINT", url.as_str())])
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+        };
+        let mut cfg = S3Config::default();
+        cfg.disable_ec2_metadata = uses_web_identity(&env);
+        let ctx = Context::new()
+            .with_http_send(HttpTransporter::default())
+            .with_env(env);
+
+        let _ = default_credential_provider(&cfg)
+            .provide_credential(&ctx)
+            .await;
+        metadata_token.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_failed_web_identity_does_not_fall_back_to_instance_role() {
+        // The context has no file reader, so reading the token fails.
+        let web_identity = [
+            ("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/test"),
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", "/token"),
+        ];
+        assert_metadata_requests(&web_identity, 0).await;
+        assert_metadata_requests(&[], 1).await;
     }
 }
