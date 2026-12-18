@@ -140,14 +140,13 @@ pub(crate) fn s3_config_build(
     cfg.disable_ec2_metadata |= uses_web_identity(&OsEnv);
 
     let has_static_key = cfg.access_key_id.is_some() && cfg.secret_access_key.is_some();
-    let provider: Option<Arc<dyn ProvideCredentialDyn<Credential = AwsCredential>>> =
-        match customized_credential_load {
-            Some(loader) => Some(Arc::clone(&loader.0)),
-            None if cfg.role_arn.is_none() && !has_static_key => {
-                Some(Arc::new(default_credential_provider(&cfg)))
-            }
-            None => None,
-        };
+    let provider: Option<DynAwsCredentialProvider> = match customized_credential_load {
+        Some(loader) => Some(Arc::clone(&loader.0)),
+        None if cfg.role_arn.is_none() && !has_static_key => {
+            Some(Arc::new(default_credential_provider(&cfg)))
+        }
+        None => None,
+    };
 
     let mut builder = cfg
         .into_builder()
@@ -162,6 +161,8 @@ pub(crate) fn s3_config_build(
     Ok(Operator::new(builder)?)
 }
 
+type DynAwsCredentialProvider = Arc<dyn ProvideCredentialDyn<Credential = AwsCredential>>;
+
 fn uses_web_identity(env: &impl Env) -> bool {
     env.var("AWS_ROLE_ARN").is_some()
         && env
@@ -170,10 +171,15 @@ fn uses_web_identity(env: &impl Env) -> bool {
 }
 
 /// The provider opendal's S3 builder uses when nothing is overridden.
+///
+/// Copied from `S3Builder::build` in opendal-service-s3 (`backend.rs`): check it on every opendal
+/// upgrade.
 fn default_credential_provider(cfg: &S3Config) -> DefaultCredentialProvider {
     let mut builder = DefaultCredentialProvider::builder();
     if cfg.disable_config_load {
         builder = builder.no_env().no_profile();
+    } else if let Some(profile) = cfg.profile.as_deref().filter(|profile| !profile.is_empty()) {
+        builder = builder.with_profile(profile);
     }
     if cfg.disable_ec2_metadata {
         builder = builder.no_imds();
@@ -187,7 +193,7 @@ fn default_credential_provider(cfg: &S3Config) -> DefaultCredentialProvider {
 /// "No credential" is retried too, because reqsign's provider chains return it when a provider
 /// fails.
 #[derive(Debug)]
-struct RetryingCredentialProvider(Arc<dyn ProvideCredentialDyn<Credential = AwsCredential>>);
+struct RetryingCredentialProvider(DynAwsCredentialProvider);
 
 impl ProvideCredential for RetryingCredentialProvider {
     type Credential = AwsCredential;
@@ -258,29 +264,30 @@ mod tests {
     use super::*;
     use crate::io::FileIOBuilder;
 
-    /// Fails its first load with an error and its second with no credential, then succeeds.
-    #[derive(Debug, Default)]
-    struct FlakyProvider {
+    /// Answers its n-th load (counting from 0) with `script(n)`.
+    #[derive(Debug)]
+    struct ScriptedProvider {
         loads: AtomicUsize,
+        script: fn(usize) -> reqsign_core::Result<Option<AwsCredential>>,
     }
 
-    impl ProvideCredential for FlakyProvider {
+    impl ScriptedProvider {
+        fn new(script: fn(usize) -> reqsign_core::Result<Option<AwsCredential>>) -> Self {
+            Self {
+                loads: AtomicUsize::new(0),
+                script,
+            }
+        }
+    }
+
+    impl ProvideCredential for ScriptedProvider {
         type Credential = AwsCredential;
 
         async fn provide_credential(
             &self,
             _ctx: &Context,
         ) -> reqsign_core::Result<Option<AwsCredential>> {
-            match self.loads.fetch_add(1, Ordering::SeqCst) {
-                0 => Err(reqsign_core::Error::rate_limited("Throttling")),
-                1 => Ok(None),
-                _ => Ok(Some(AwsCredential {
-                    access_key_id: "key".to_string(),
-                    secret_access_key: "secret".to_string(),
-                    session_token: None,
-                    expires_in: None,
-                })),
-            }
+            (self.script)(self.loads.fetch_add(1, Ordering::SeqCst))
         }
     }
 
@@ -296,7 +303,18 @@ mod tests {
             .create_async()
             .await;
         let file_io = FileIOBuilder::new("s3")
-            .with_extension(CustomAwsCredentialLoader::new(FlakyProvider::default()))
+            .with_extension(CustomAwsCredentialLoader::new(ScriptedProvider::new(
+                |load| match load {
+                    0 => Err(reqsign_core::Error::rate_limited("Throttling")),
+                    1 => Ok(None),
+                    _ => Ok(Some(AwsCredential {
+                        access_key_id: "key".to_string(),
+                        secret_access_key: "secret".to_string(),
+                        session_token: None,
+                        expires_in: None,
+                    })),
+                },
+            )))
             .with_props([
                 (S3_ENDPOINT, server.url()),
                 (S3_REGION, "us-east-1".to_string()),
@@ -308,26 +326,11 @@ mod tests {
         head.assert_async().await;
     }
 
-    #[derive(Debug, Default)]
-    struct DeniedProvider {
-        loads: AtomicUsize,
-    }
-
-    impl ProvideCredential for DeniedProvider {
-        type Credential = AwsCredential;
-
-        async fn provide_credential(
-            &self,
-            _ctx: &Context,
-        ) -> reqsign_core::Result<Option<AwsCredential>> {
-            self.loads.fetch_add(1, Ordering::SeqCst);
-            Err(reqsign_core::Error::permission_denied("AccessDenied"))
-        }
-    }
-
     #[tokio::test]
     async fn test_permanent_credential_error_is_not_retried() {
-        let provider = Arc::new(DeniedProvider::default());
+        let provider = Arc::new(ScriptedProvider::new(|_| {
+            Err(reqsign_core::Error::permission_denied("AccessDenied"))
+        }));
         let result = RetryingCredentialProvider(provider.clone())
             .provide_credential(&Context::new())
             .await;
