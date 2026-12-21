@@ -100,6 +100,7 @@ hashbrown = "0.17.0"
 expect-test = { workspace = true }
 iceberg_test_utils = { path = "../test_utils", features = ["tests"] }
 mockall = { workspace = true }
+mockito = { workspace = true }
 pretty_assertions = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
