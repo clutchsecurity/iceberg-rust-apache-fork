@@ -154,7 +154,8 @@ pub(crate) fn s3_config_build(
 type DynAwsCredentialProvider = Arc<dyn ProvideCredentialDyn<Credential = AwsCredential>>;
 
 /// Picks the credential provider to wrap in a retry, or `None` to keep opendal's own chain (static
-/// keys, `role_arn`). Under web identity it also turns off the instance role for every chain.
+/// keys, `role_arn`). Under web identity it also turns off the instance role for every chain, and
+/// the container and `credential_process` providers for the default chain.
 fn retrying_credential_provider(
     cfg: &mut S3Config,
     customized_credential_load: &Option<CustomAwsCredentialLoader>,
@@ -168,7 +169,7 @@ fn retrying_credential_provider(
     let inner: DynAwsCredentialProvider = match customized_credential_load {
         Some(loader) => Arc::clone(&loader.0),
         None if cfg.role_arn.is_none() && !has_static_key => {
-            Arc::new(default_credential_provider(cfg))
+            Arc::new(default_credential_provider(cfg, web_identity))
         }
         None => return None,
     };
@@ -185,11 +186,12 @@ fn uses_web_identity(env: &impl Env) -> bool {
             .is_some_and(|path| !path.is_empty())
 }
 
-/// The provider opendal's S3 builder uses when nothing is overridden.
+/// The provider opendal's S3 builder uses when nothing is overridden, and under web identity
+/// without the other providers a failed web identity load would fall through to.
 ///
 /// Copied from `S3Builder::build` in opendal-service-s3 (`backend.rs`): check it on every opendal
 /// upgrade.
-fn default_credential_provider(cfg: &S3Config) -> DefaultCredentialProvider {
+fn default_credential_provider(cfg: &S3Config, web_identity: bool) -> DefaultCredentialProvider {
     let mut builder = DefaultCredentialProvider::builder();
     if cfg.disable_config_load {
         builder = builder.no_env().no_profile();
@@ -198,6 +200,10 @@ fn default_credential_provider(cfg: &S3Config) -> DefaultCredentialProvider {
     }
     if cfg.disable_ec2_metadata {
         builder = builder.no_imds();
+    }
+    if web_identity {
+        // The container (ECS, EKS Pod Identity) and `credential_process` are other identities too.
+        builder = builder.no_ecs().no_process();
     }
     builder.build()
 }
@@ -406,8 +412,9 @@ mod tests {
         assert!(!wrapped(role_arn, None));
     }
 
-    /// Loads from the default setup with `envs` and checks how often it asks for instance metadata.
-    async fn assert_metadata_requests(envs: &[(&str, &str)], expected: usize) {
+    /// Loads from the default setup with `envs` and checks how often it asks the instance metadata
+    /// service and the container credentials endpoint.
+    async fn assert_other_identity_requests(envs: &[(&str, &str)], expected: usize) {
         let mut server = Server::new_async().await;
         let metadata_token = server
             .mock("PUT", "/latest/api/token")
@@ -415,12 +422,22 @@ mod tests {
             .expect(expected)
             .create_async()
             .await;
+        let container = server
+            .mock("GET", "/container")
+            .with_status(500)
+            .expect(expected)
+            .create_async()
+            .await;
         let url = server.url();
+        let container_url = format!("{url}/container");
         let env = StaticEnv {
             home_dir: None,
             envs: envs
                 .iter()
-                .chain(&[("AWS_EC2_METADATA_SERVICE_ENDPOINT", url.as_str())])
+                .chain(&[
+                    ("AWS_EC2_METADATA_SERVICE_ENDPOINT", url.as_str()),
+                    ("AWS_CONTAINER_CREDENTIALS_FULL_URI", container_url.as_str()),
+                ])
                 .map(|(key, value)| (key.to_string(), value.to_string()))
                 .collect(),
         };
@@ -431,16 +448,17 @@ mod tests {
 
         let _ = provider.provide_credential(&ctx).await;
         metadata_token.assert_async().await;
+        container.assert_async().await;
     }
 
     #[tokio::test]
-    async fn test_failed_web_identity_does_not_fall_back_to_instance_role() {
+    async fn test_failed_web_identity_does_not_fall_back_to_another_identity() {
         // The context has no file reader, so reading the token fails.
         let web_identity = [
             ("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/test"),
             ("AWS_WEB_IDENTITY_TOKEN_FILE", "/token"),
         ];
-        assert_metadata_requests(&web_identity, 0).await;
-        assert_metadata_requests(&[], 1).await;
+        assert_other_identity_requests(&web_identity, 0).await;
+        assert_other_identity_requests(&[], 1).await;
     }
 }
